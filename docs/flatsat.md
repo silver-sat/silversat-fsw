@@ -15,7 +15,7 @@ make console        # watch its console (Ctrl-C to stop)
  Codespace ──┐                      ┌─ Ubuntu box "flatsat" ─────────────────┐
  Codespace ──┼── tailnet ───────────┤  OpenOCD   :3333 ── USB ── Nucleo (ST-LINK)
  CI ─────────┘  (Tailscale)         │  ser2net   :4000 ── console (USART2)  │
-                                    │  ser2net   :4001 ── FT232H ── radio UART
+                                    │  ser2net   :4001 ── CP2102N ── radio UART
                                     │  ser2net   :4002 ── Pico ── NRST      │
                                     └────────────────────────────────────────┘
 ```
@@ -23,8 +23,8 @@ make console        # watch its console (Ctrl-C to stop)
 - **OpenOCD** is the GDB server for the Nucleo's on-board ST-LINK: `make
   flash` loads firmware through it, and `make debug` debugs through it.
 - **ser2net** puts three serial ports on TCP ports: the console (the
-  ST-LINK's serial port, USART2), the radio UART (USART1, through an
-  FT232H), and the reset controller. `make console` reads the first, the
+  ST-LINK's serial port, USART2), the radio UART (USART1, through a
+  CP2102N USB-serial adapter), and the reset controller. `make console` reads the first, the
   radio simulator talks to the second, and `make reset` drives the third.
 - **Tailscale** connects them. Codespaces and CI can reach only those four
   ports on the flatsat, and nothing else on the box's network.
@@ -204,8 +204,26 @@ small team). In its admin console:
 ### 2. The box
 
 Ubuntu 24.04 or later. Plug the Nucleo into it by its own USB connector,
-and the FT232H by USB, wired to the Nucleo as in docs/nucleo-on-your-desk.md
-(FT232H D0 to Nucleo D2, D1 to D8, GND to GND).
+and the radio UART's USB-serial adapter, an Adafruit CP2102N breakout, by
+USB. Wire the adapter to the Nucleo as in docs/nucleo-on-your-desk.md:
+
+| CP2102N | Nucleo |
+|---|---|
+| TX (it transmits) | D2 (PA10) |
+| RX (it receives) | D8 (PA9) |
+| GND | GND |
+
+Connect no power pins. Before wiring, check the adapter's logic is 3.3 V,
+never 5 V: with USB plugged in, TX to GND reads about 3.3 V (3.28 V on
+ours).
+
+Plug the adapter into the box's **front USB-A port**. Neither rear USB-C
+port has worked since the box rebooted on 2026-11-27: the FT232H that was
+the radio adapter until then was on one, and was never seen again, and in
+either port it now gets no power (its LED, lit on a Mac, stays dark). A
+fault in the box, a BIOS setting, or that reboot's kernel update are all
+possible; it hasn't been tracked down. Keep the adapter off the keyboard
+hub too (below, "Reset controller").
 
 Pin names like D2, D9 or A0, and "the Arduino power header" (3V3, 5V,
 GND, RESET), refer to the Nucleo's Arduino headers: the short sockets laid
@@ -360,7 +378,7 @@ do not move when devices re-enumerate, which `/dev/ttyACM*` does:
 ```sh
 ls /dev/serial/by-id/
 # usb-STMicroelectronics_STM32_STLink_066B...-if02   the console
-# usb-FTDI_..._-if00-port0                            the FT232H
+# usb-Silicon_Labs_CP2102N_..._-if00-port0             the radio adapter
 # usb-..._Pico_...-if02                              the reset controller
 ```
 
@@ -389,6 +407,38 @@ ls -l /dev/flatsat-console
 Use your probe's serial and interface number: `udevadm info -q property -n
 /dev/ttyACM<n> | grep -E 'ID_SERIAL_SHORT|ID_USB_INTERFACE_NUM'`.
 
+The radio adapter gets a name the same way. Every CP2102N has its own
+serial from the factory, and the rule keys on it, so the name follows the
+adapter to any USB port, and changing the adapter means changing only this
+rule:
+
+```sh
+sudo tee /etc/udev/rules.d/73-flatsat-radio.rules <<'EOF'
+# The flatsat's radio UART (Nucleo USART1): an Adafruit CP2102N. Keyed on
+# the chip's serial, so another USB-serial adapter on the bench can't claim it.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", \
+  ATTRS{serial}=="80ea0131ff9df011898bfd92bb936ffa", \
+  GROUP="dialout", MODE="0660", SYMLINK+="flatsat-radio"
+EOF
+sudo udevadm control --reload
+sudo udevadm trigger --subsystem-match=tty
+sudo udevadm settle
+ls -l /dev/flatsat-radio          # -> ttyUSB0
+```
+
+For another adapter, read its serial with `udevadm info -q property -n
+/dev/ttyUSB0 | grep -E 'ID_VENDOR_ID|ID_MODEL_ID|ID_SERIAL_SHORT'`, and
+change the vendor and product IDs to match it (an FT232H is `0403`,
+`6014`).
+
+**Remove brltty**, the braille-display service, before plugging in a
+CP2102N. Ubuntu installs it with the desktop, and its udev rules list the
+CP2102N's USB ID, so it can take the port as soon as the adapter appears:
+
+```sh
+sudo apt purge brltty
+```
+
 Prove the symlink does its job by forcing the thing it protects against —
 power-cycle the board and check the name comes back, whatever `ttyACM`
 number it lands on:
@@ -415,14 +465,14 @@ connection: &console
       mdns: false
     connector: serialdev,/dev/flatsat-console,115200n81,local
 
-# The radio UART (USART1), through the FT232H.
+# The radio UART (USART1), through the CP2102N.
 connection: &radio
     accepter: tcp,4001
     enable: on
     options:
       kickolduser: true
       mdns: false
-    connector: serialdev,/dev/serial/by-id/usb-FTDI_..._-if00-port0,19200n81,local
+    connector: serialdev,/dev/flatsat-radio,19200n81,local
 
 # The reset controller: the Pico's second CDC port (-if02, the data port;
 # -if00 is its REPL). Baud is meaningless over USB CDC, but ser2net wants one.
@@ -474,7 +524,14 @@ Most hubs report per-port power switching to `uhubctl` but don't actually
 cut the port's power (VBUS). The Nucleo hangs off the one hub on this box
 that does, hub 3-4 port 1: `sudo uhubctl -l 3-4 -p 1 -a cycle -d 5` really
 power-cycles it (checked with a USB lamp, 2026-10-29). Check any other hub
-the same way before trusting it. A power cycle clears the backup SRAM,
+the same way before trusting it.
+
+That hub runs on the box's power and budgets little for each port. At
+boot the kernel refuses the ST-LINK ("rejected 1 configuration due to
+insufficient available bus power"), and about 10 s later it is configured
+anyway ("exceeds power limit by 200mA"). It has worked so far, but plug
+nothing else into the keyboard, and if the Nucleo's ports are missing
+after a reboot, suspect this first. A power cycle clears the backup SRAM,
 though, so for an ordinary reset the rig pulls NRST low instead, which
 keeps it.
 
@@ -703,9 +760,9 @@ OpenOCD can then reach the ST-LINK, and write nowhere.
 [Service]
 # A throwaway user that exists only while the service runs. BOTH groups
 # are needed and it is not obvious why: the openocd package's USB rules
-# claim the ST-LINK and the FT232H and put them in plugdev, while the QT
-# Py matches no such rule and keeps Ubuntu's default dialout. Drop either
-# group and one of the three ports stops opening.
+# claim the ST-LINK and put it in plugdev, while the Pico and the radio
+# adapter get dialout (Ubuntu's default, and their own udev rules). Drop
+# either group and a port stops opening.
 DynamicUser=yes
 SupplementaryGroups=dialout plugdev
 ProtectHome=yes
@@ -753,7 +810,7 @@ Lock accounts nobody uses with `sudo passwd -l <name>`.
 flatsat box doesn't need: network discovery (avahi), printing (cups),
 ModemManager, remote desktop, and Bluetooth. ModemManager matters for the
 board, not just security: it sends modem commands to every new serial port,
-the Nucleo's and the FT232H's included.
+the Nucleo's and the radio adapter's included.
 
 ```sh
 sudo systemctl disable --now avahi-daemon.service avahi-daemon.socket \
@@ -1029,6 +1086,18 @@ because the firmware doesn't use it.
 
   ser2net opens connectors by path, so it needs the restart. OpenOCD does
   not: `BindsTo=dev-stlink.device` restarts it with the probe.
+
+  For the radio (port 4001), check `ls -l /dev/flatsat-radio` and `lsusb |
+  grep 10c4`. Nothing at all in `lsusb` or `sudo dmesg -w` when you plug
+  the adapter in means the port or the cable, not the adapter: try the
+  front USB-A port. `radio_sim.py` prints nothing in this case, because it
+  drops ser2net's error text as non-KISS bytes, and CI doesn't use the
+  radio port, so this fails silently: the FT232H was gone from Nov 27 to
+  Dec 3, 2026 with every run green.
+- **Telemetry stops after the radio adapter is unplugged or ser2net
+  restarts**, console fine: stop `radio_sim.py` (Ctrl-C) and start it
+  again. It doesn't reconnect by itself, and ser2net opens the device
+  afresh for each new connection.
 - **`Device open failure: Permission denied`**: ser2net can't open that
   serial port. Check what the running service actually has, not what the
   drop-in was meant to say — the two can differ, and then one port works
