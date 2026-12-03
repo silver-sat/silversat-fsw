@@ -1081,11 +1081,12 @@ because the firmware doesn't use it.
   sudo uhubctl -l 3-4 -p 1 -a cycle -d 5
   sleep 3
   ls -l /dev/serial/by-id/      # the ST-LINK line is back
-  sudo systemctl restart ser2net
   ```
 
-  ser2net opens connectors by path, so it needs the restart. OpenOCD does
-  not: `BindsTo=dev-stlink.device` restarts it with the probe.
+  Then run `make console` again. ser2net needs no restart: it opens the
+  device afresh for each new connection (checked 2026-12-03 by unplugging
+  the Nucleo). OpenOCD doesn't either: `BindsTo=dev-stlink.device`
+  restarts it with the probe.
 
   For the radio (port 4001), check `ls -l /dev/flatsat-radio` and `lsusb |
   grep 10c4`. Nothing at all in `lsusb` or `sudo dmesg -w` when you plug
@@ -1097,7 +1098,8 @@ because the firmware doesn't use it.
 - **Telemetry stops after the radio adapter is unplugged or ser2net
   restarts**, console fine: stop `radio_sim.py` (Ctrl-C) and start it
   again. It doesn't reconnect by itself, and ser2net opens the device
-  afresh for each new connection.
+  afresh for each new connection. Unplugging the Nucleo doesn't need this:
+  the adapter's port stays, and telemetry resumes when the board boots.
 - **`Device open failure: Permission denied`**: ser2net can't open that
   serial port. Check what the running service actually has, not what the
   drop-in was meant to say — the two can differ, and then one port works
