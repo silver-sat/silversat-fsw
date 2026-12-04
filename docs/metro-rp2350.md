@@ -85,12 +85,32 @@ check it. Then wire it like this, whatever the label seems to say:
 | D0 | D1 |
 | GND | GND |
 
-A USB-serial adapter should wire the same way, its RX to D1 and its TX to D0,
-but that hasn't been tried yet. Then:
+A USB-serial adapter wires the same way, its RX to D1 and its TX to D0.
+Telemetry has been read through Adafruit's USB to TTL Serial Cable (product
+954), wired by colour:
+
+| Metro RP2350 | Cable (954) |
+|---|---|
+| D1 | White (the cable receives) |
+| D0 | Green (the cable transmits) |
+| GND | Black |
+
+Leave the red wire unconnected. It carries 5 V from the computer, and the
+board already has power from its own USB. The cable's signals are 3.3 V.
+
+Then, with the bridge's data port or the cable's port (on a Mac,
+`/dev/cu.usbserial-…` for the cable; `ls /dev/cu.*` before and after
+plugging it in shows which):
 
 ```sh
 python3 sim/radio_sim.py --port /dev/cu.usbmodemXXXXX --baud 19200 --listen
 ```
+
+**Nothing arrives?** Check the mode on the console first: deploy mode sends
+no telemetry for 45 minutes, and the status line says `mode deploy`. Wire D2
+to GND and press Reset once for test mode (above). Only then suspect the
+wiring. To test a cable on its own, touch its white and green wires together
+and open its port with `tio -b 19200`: what you type should echo.
 
 Add a command to the end of that line to send one, for example
 `temperature set_enabled false`.
